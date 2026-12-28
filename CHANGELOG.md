@@ -10,6 +10,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+**WhatsApp on the PC.** Say "connect WhatsApp" and scan the code. Ultron then reads your
+unread chats, says who wrote, and sends a message after reading it back and hearing your
+yes. An unclear name is asked about, never guessed. The bridge is now built on first use:
+its compiled code was never in the repo, so the WhatsApp channel could not start. Hindi
+and emoji no longer stop it on Windows, and a failed send is no longer reported as sent.
+
+**Routines.** "Every day at 9 pm, sum up my mail and WhatsApp" runs by itself and tells you
+the result, also on Telegram. Unattended, Ultron can only look things up; the only actions
+are fixed ones you set yourself.
+
+**From OpenJarvis:** skills are scanned for prompt injection before they are installed;
+skill names can't point outside the skills folder; `apply_patch` keeps to the allowed
+folders; `shell_exec` stops the whole process tree on a timeout; long chats no longer lose
+recent messages when they are summed up.
+
 **Faster voice.** Hands-free with the local ears writes your sentence down while you
 pause, and answers as soon as it reads as finished instead of always waiting the full
 pause. The first words are spoken sooner.

@@ -7,6 +7,7 @@ incoming-message forwarding.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -14,7 +15,7 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ultron.channels._stubs import (
     BaseChannel,
@@ -41,6 +42,10 @@ if not _BRIDGE_SRC.exists():
 
 # Default runtime directory (npm install + auth state).
 _DEFAULT_RUNTIME_DIR = get_config_dir() / "whatsapp_baileys_bridge"
+
+# What the bridge is built from. The compiled dist/ is not in the repo.
+_BUILD_FILES = ("package.json", "package-lock.json", "tsconfig.json", "src/bridge.ts")
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 @ChannelRegistry.register("whatsapp_baileys")
@@ -84,18 +89,21 @@ class WhatsAppBaileysChannel(BaseChannel):
         self._stop_event = threading.Event()
         self._runtime_dir = _DEFAULT_RUNTIME_DIR
         self._last_qr: str = ""
+        self._event_handlers: List[Callable[[Dict[str, Any]], None]] = []
+        self._write_lock = threading.Lock()
+        self.last_error: str = ""
 
     # -- bridge lifecycle -------------------------------------------------------
 
     def _ensure_bridge(self) -> Path:
-        """Copy bundled bridge to runtime dir and run ``npm install`` if needed.
+        """Install and compile the bundled bridge in the runtime dir if needed.
 
         Returns the path to ``dist/bridge.js``.
 
         Raises
         ------
         RuntimeError
-            If ``node`` is not found on ``PATH``.
+            If ``node`` is not found on ``PATH``, or npm fails.
         """
         if shutil.which("node") is None:
             raise RuntimeError(
@@ -105,44 +113,58 @@ class WhatsAppBaileysChannel(BaseChannel):
 
         runtime = self._runtime_dir
         runtime.mkdir(parents=True, exist_ok=True)
+        bridge_js = runtime / "dist" / "bridge.js"
 
-        # Copy package.json + dist/ from bundled source if not already present,
-        # or if the bundled version is newer.
-        pkg_dst = runtime / "package.json"
-        pkg_src = _BRIDGE_SRC / "package.json"
-        if pkg_src.exists() and (
-            not pkg_dst.exists() or pkg_src.stat().st_mtime > pkg_dst.stat().st_mtime
-        ):
-            shutil.copy2(pkg_src, pkg_dst)
+        # Rebuild whenever the bundled source changed (an update), or the last
+        # build didn't finish: the stamp is written after it.
+        sources = {
+            name: (_BRIDGE_SRC / name).read_bytes()
+            for name in _BUILD_FILES
+            if (_BRIDGE_SRC / name).exists()
+        }
+        digest = hashlib.sha256()
+        for name, data in sources.items():
+            digest.update(name.encode() + b"\0" + data + b"\0")
+        stamp = runtime / "build.stamp"
+        built = stamp.exists() and stamp.read_text().strip() == digest.hexdigest()
 
-        dist_dst = runtime / "dist"
-        dist_src = _BRIDGE_SRC / "dist"
-        if dist_src.exists():
-            if dist_dst.exists():
-                shutil.rmtree(dist_dst)
-            shutil.copytree(dist_src, dist_dst)
+        if not built or not bridge_js.exists():
+            for name, data in sources.items():
+                target = runtime / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            self._npm("ci", "--include=dev", "--no-audit", "--no-fund")
+            self._npm("run", "build")
+            if not bridge_js.exists():
+                raise RuntimeError(
+                    f"Bridge entry point not found at {bridge_js}.  "
+                    "Ensure the bridge TypeScript has been compiled."
+                )
+            stamp.write_text(digest.hexdigest())
+        return bridge_js
 
-        # Run npm install if node_modules is missing.
-        node_modules = runtime / "node_modules"
-        if not node_modules.exists():
-            logger.info("Running npm install in %s", runtime)
-            # On Windows "npm" is npm.cmd; CreateProcess can't find or run the
-            # extensionless script (same as gui_cmd).
-            npm = (os.name == "nt" and shutil.which("npm.cmd")) or "npm"
+    def _npm(self, *args: str) -> None:
+        """Run npm in the runtime dir; its own words are the error message."""
+        # On Windows "npm" is npm.cmd; CreateProcess can't find or run the
+        # extensionless script (same as gui_cmd).
+        npm = (os.name == "nt" and shutil.which("npm.cmd")) or "npm"
+        logger.info("Running npm %s in %s", args[0], self._runtime_dir)
+        try:
             subprocess.run(
-                [npm, "install", "--production"],
-                cwd=str(runtime),
+                [npm, *args],
+                cwd=str(self._runtime_dir),
                 check=True,
                 capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=600,
+                creationflags=_NO_WINDOW,
             )
-
-        bridge_js = runtime / "dist" / "bridge.js"
-        if not bridge_js.exists():
-            raise RuntimeError(
-                f"Bridge entry point not found at {bridge_js}.  "
-                "Ensure the bridge TypeScript has been compiled."
-            )
-        return bridge_js
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or "").strip()[-300:]
+            raise RuntimeError(f"npm {args[0]} failed: {detail}") from exc
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"npm {args[0]} failed: {exc}") from exc
 
     # -- BaseChannel interface ---------------------------------------------------
 
@@ -152,28 +174,36 @@ class WhatsAppBaileysChannel(BaseChannel):
             return
 
         self._status = ChannelStatus.CONNECTING
+        self._stop_event.clear()
 
         try:
             bridge_js = self._ensure_bridge()
         except RuntimeError as exc:
             logger.error("Bridge setup failed: %s", exc)
+            self.last_error = str(exc)
             self._status = ChannelStatus.ERROR
+            return
+        if self._stop_event.is_set():  # disconnected while it was being built
+            self._status = ChannelStatus.DISCONNECTED
             return
 
         auth = self._auth_dir or str(self._runtime_dir / "auth")
 
         try:
-            self._stop_event.clear()
             self._process = subprocess.Popen(
                 ["node", str(bridge_js), "--auth-dir", auth],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+                # Nobody reads it, and a full pipe would block the bridge.
+                stderr=subprocess.DEVNULL,
+                # Not the Windows code page, which can't hold Hindi or an emoji.
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
+                creationflags=_NO_WINDOW,
             )
             self._reader_thread = threading.Thread(
-                target=self._reader_loop,
+                target=self._read_until_exit,
                 daemon=True,
             )
             self._reader_thread.start()
@@ -181,8 +211,9 @@ class WhatsAppBaileysChannel(BaseChannel):
                 "WhatsApp Baileys bridge started (pid=%s)",
                 self._process.pid,
             )
-        except Exception:
+        except Exception as exc:
             logger.exception("Failed to start bridge subprocess")
+            self.last_error = str(exc)
             self._status = ChannelStatus.ERROR
 
     def disconnect(self) -> None:
@@ -204,7 +235,8 @@ class WhatsAppBaileysChannel(BaseChannel):
             self._process = None
 
         if self._reader_thread is not None:
-            self._reader_thread.join(timeout=5.0)
+            if self._reader_thread is not threading.current_thread():
+                self._reader_thread.join(timeout=5.0)
             self._reader_thread = None
 
         self._status = ChannelStatus.DISCONNECTED
@@ -248,6 +280,26 @@ class WhatsAppBaileysChannel(BaseChannel):
         """Register a callback for incoming messages."""
         self._handlers.append(handler)
 
+    def on_event(self, handler: Callable[[Dict[str, Any]], None]) -> None:
+        """Register a callback for every raw bridge event (see bridge.ts).
+
+        One more event comes from here: ``{"type": "exit"}``, when the bridge
+        process ends.
+        """
+        self._event_handlers.append(handler)
+
+    def command(self, cmd: Dict[str, Any]) -> None:
+        """Send a raw command to the bridge (see bridge.ts)."""
+        self._write_command(cmd)
+
+    def wait_exit(self, timeout: float) -> None:
+        """Give the bridge up to *timeout* seconds to end by itself."""
+        if self._process is not None:
+            try:
+                self._process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                pass
+
     # -- internal helpers -------------------------------------------------------
 
     def _write_command(self, cmd: Dict[str, Any]) -> None:
@@ -255,8 +307,16 @@ class WhatsAppBaileysChannel(BaseChannel):
         if self._process is None or self._process.stdin is None:
             raise RuntimeError("Bridge process not running")
         line = json.dumps(cmd, separators=(",", ":")) + "\n"
-        self._process.stdin.write(line)
-        self._process.stdin.flush()
+        with self._write_lock:
+            self._process.stdin.write(line)
+            self._process.stdin.flush()
+
+    def _read_until_exit(self) -> None:
+        """Reader thread: handle events until the bridge process ends."""
+        self._reader_loop()
+        if self._status != ChannelStatus.ERROR:
+            self._status = ChannelStatus.DISCONNECTED
+        self._handle_bridge_event({"type": "exit"})
 
     def _reader_loop(self) -> None:
         """Background thread: read JSON lines from bridge stdout."""
@@ -327,7 +387,17 @@ class WhatsAppBaileysChannel(BaseChannel):
 
         elif event_type == "error":
             logger.error("Bridge error: %s", event.get("message", "unknown"))
+            self.last_error = str(event.get("message", "unknown"))
             self._status = ChannelStatus.ERROR
+
+        elif event_type == "warning":
+            logger.warning("Bridge warning: %s", event.get("message", "unknown"))
+
+        for handler in self._event_handlers:
+            try:
+                handler(event)
+            except Exception:
+                logger.exception("WhatsApp Baileys event handler error")
 
     def _publish_sent(self, channel: str, content: str, conversation_id: str) -> None:
         """Publish a CHANNEL_MESSAGE_SENT event on the bus."""

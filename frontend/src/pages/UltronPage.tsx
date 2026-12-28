@@ -22,6 +22,7 @@ import { PhoneSettings, pageBefore, WhatsNew, type SettingsPage } from '../compo
 import { UpdateSheet, useUpdate } from '../components/PhoneUpdate';
 import { LinkQr, PhoneScan } from '../components/PhoneLink';
 import { PhoneSetup, type SetupStep } from '../components/PhoneSetup';
+import { WhatsAppLink } from '../components/WhatsAppLink';
 import { Tip } from '../components/Tip';
 import { answer, cloudNames, errorText, forgetPcKeys, gemmaState, openKeyPage, pcKeys, routes as phoneRoutes, saveQr, warmGemma, why } from '../lib/brain';
 import { hydrateVault } from '../lib/vault';
@@ -2619,6 +2620,10 @@ export function UltronPage() {
                 On, only this window can change or restart Ultron. A copied build has no key, so it
                 can’t claim to be yours. Off, Ultron runs open for anyone.
               </p>
+            </fieldset>
+            <fieldset>
+              <legend>WhatsApp</legend>
+              <WhatsAppLink />
             </fieldset>
             <fieldset>
               <legend>Phone</legend>

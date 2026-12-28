@@ -65,6 +65,7 @@ MagicMock/
 site/
 
 # Frontend
+.tools/
 frontend/node_modules/
 frontend/dist/
 

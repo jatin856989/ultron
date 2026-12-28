@@ -331,9 +331,7 @@ class TestApplyPatchTool:
 
         def create_directory_and_racing_file(directory, *args, **kwargs):
             original_mkdir(directory, *args, **kwargs)
-            # Path.mkdir is patched for every thread: ignore folders made elsewhere.
-            if directory == tmp_path:
-                target.write_text("another writer\n", encoding="utf-8")
+            target.write_text("another writer\n", encoding="utf-8")
 
         monkeypatch.setattr(Path, "mkdir", create_directory_and_racing_file)
         patch = "--- /dev/null\n+++ b/raced.txt\n@@ -0,0 +1 @@\n+new content\n"
@@ -397,3 +395,20 @@ class TestApplyPatchTool:
 
         assert result.success is True, result.content
         assert target.read_text(encoding="utf-8") == "created\n"
+
+    def test_rejects_path_outside_allowed_dirs(self, tmp_path):
+        allowed = tmp_path / "allowed"
+        outside = tmp_path / "outside.txt"
+        allowed.mkdir()
+        outside.write_text("before\n", encoding="utf-8")
+        patch = "@@ -1 +1 @@\n-before\n+after\n"
+
+        result = ApplyPatchTool(allowed_dirs=[str(allowed)]).execute(
+            patch=patch,
+            path=str(outside),
+            backup=False,
+        )
+
+        assert result.success is False
+        assert "outside allowed directories" in result.content
+        assert outside.read_text(encoding="utf-8") == "before\n"

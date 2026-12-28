@@ -326,7 +326,9 @@ def _kv(key: str, value: str | None = None) -> str | None:
 
 
 def _scheduler() -> None:
-    """Fire due reminders and the daily morning brief (checked every 15 s)."""
+    """Fire due reminders, routines and the daily morning brief (checked every 15 s)."""
+    from ultron.server import routines
+
     brief_at = os.environ.get("ULTRON_BRIEF_TIME", "08:00")
     while True:
         try:
@@ -359,6 +361,7 @@ def _scheduler() -> None:
                 text = ultron_brain.persona(text)
                 push_event("brief", text)
                 _telegram(f"☀️ {text}")
+            routines.tick()
         except Exception:
             logger.warning("Ultron scheduler error", exc_info=True)
         time.sleep(15)
@@ -384,7 +387,13 @@ def _warm_vision() -> None:
 
 
 def start() -> None:
+    from ultron.server import whatsapp_tools
+
     threading.Thread(target=_scheduler, name="ultron-scheduler", daemon=True).start()
+    try:
+        whatsapp_tools.start()
+    except Exception:  # Ultron works without WhatsApp
+        logger.warning("Couldn't start WhatsApp", exc_info=True)
     threading.Thread(
         target=_warm_vision, name="ultron-warm-vision", daemon=True
     ).start()

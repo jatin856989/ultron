@@ -82,7 +82,9 @@ def get_python_executable() -> str:
     """Return the best ``python`` interpreter name on PATH.
 
     Prefers ``python3`` (Linux/macOS convention); falls back to ``python``
-    (Windows / some minimal Linux distros that ship only ``python``). Returns
+    (some minimal Linux distros ship only ``python``). Windows is the other way
+    round: ``python3`` there is mostly the Microsoft Store's empty shortcut,
+    which is on PATH but only prints "Python was not found". Returns
     the literal string ``"python3"`` when neither is found, so callers still
     get a usable command that will fail with a clear "command not found"
     rather than an empty string.
@@ -92,7 +94,8 @@ def get_python_executable() -> str:
     (:func:`shlex.quote`) before being interpolated into a ``shell=True``
     command string — paths on Windows often contain spaces.
     """
-    return shutil.which("python3") or shutil.which("python") or "python3"
+    first, second = ("python", "python3") if os.name == "nt" else ("python3", "python")
+    return shutil.which(first) or shutil.which(second) or "python3"
 
 
 def open_browser(url: str) -> None:

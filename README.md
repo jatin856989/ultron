@@ -80,6 +80,8 @@ You can use either one alone. If you have both, [link them](#pc-and-phone-togeth
 | Wake word "Ultron", hands-free | ✅ | Tap to talk for now |
 | Voice ID: answers only your voice | ✅ | |
 | Calendar and Gmail | ✅ | Through your linked PC |
+| WhatsApp: read, get alerts, send after your yes | ✅ | Through your linked PC |
+| Routines that run by themselves, on a schedule | ✅ | |
 
 ### 💻 On the PC
 
@@ -93,6 +95,8 @@ You can use either one alone. If you have both, [link them](#pc-and-phone-togeth
 - **PC care.** System status, app usage, start-up apps, closing apps and clearing temporary files.
 - **Browser, files and clipboard.** It opens web pages, reads them, clicks and types in them, opens your files, and reads your clipboard when you ask.
 - **Telegram.** Send a text or a voice note from anywhere and get a voice reply.
+- **WhatsApp.** *"Any new WhatsApp messages?"* *"Message Mom on WhatsApp that I'm late."* It reads the text back and sends only after your yes. Say *"connect WhatsApp"* once and scan the code. [How it works](#whatsapp-and-routines).
+- **Routines.** *"Every day at 9 pm, sum up my mail and WhatsApp."* It does it alone and tells you, here and on Telegram.
 - **Languages.** English, Hindi and Brazilian Portuguese, and Spanish on the phone.
 - **The looks.** A floating orb on your desktop and a full-screen HUD. Prefer a face? Say *"humanoid mode"*.
 
@@ -389,6 +393,24 @@ Then open **http://localhost:5173/ultron**.
 **Talk to it:** say **"Ultron"**, then your question. Or click the core in the HUD. Say **"pilot mode"** (or press **PILOT** in the HUD) to let it drive.
 
 > Only one listener runs at a time. While the HUD's mic is on, the floating orb pauses itself so you are not answered twice. Turn the HUD mic off (or close it) and the orb resumes within ~8 seconds.
+
+## WhatsApp and routines
+
+**Link WhatsApp:** say *"Ultron, connect WhatsApp"*, or press **Settings → WhatsApp → Link WhatsApp**. A page opens with a QR code. On your phone: WhatsApp → Settings → Linked devices → Link a device. The first time takes a minute, because Ultron installs the bridge (Node.js needed).
+
+| Say | What happens |
+|---|---|
+| *"Any new WhatsApp messages?"* | Your unread chats. No blue ticks are sent. |
+| *"What did Rohit say on WhatsApp?"* | The latest messages in that chat. If two people match, it asks which one. |
+| *"Tell Mom on WhatsApp I'll be late."* | Reads the message back with the name, and sends it only after your **yes**. |
+| *"Turn off WhatsApp alerts."* | No more "New WhatsApp message from…". Groups are never announced. |
+| *"Every weekday at 8, tell me my meetings and unread mail."* | A routine. Also *"every 30 minutes, tell me if my boss emailed"*: it stays quiet when there's nothing. |
+| *"Every day at 9, WhatsApp Mom good morning."* | Asks once, with the exact text. After your yes it sends that text daily. |
+| *"What are my routines?"* / *"Delete the mail routine."* | Lists or deletes them. |
+
+- **The risk.** This uses WhatsApp's linked devices through [Baileys](https://github.com/WhiskeySockets/Baileys), not an official API. WhatsApp's terms don't allow automation, and it can restrict or ban a number. Don't send bulk messages with it.
+- **Your chats** are kept on your PC for 30 days (`~/.openjarvis/whatsapp.db`), not encrypted. The link itself is in `~/.openjarvis/whatsapp_baileys_bridge/auth`: whoever copies that folder can read your WhatsApp. **Unlink** deletes both. Messages you ask about go to the AI model you chose.
+- **What a routine may do.** While nobody is watching, Ultron can only look things up. It can't send, open, delete or click, so an instruction hidden in someone's message can't make it act. The exceptions are the fixed actions you set yourself: open an app or website, music and volume, brightness, lock the PC, or one approved WhatsApp text.
 
 ## More about the voice assistant
 
