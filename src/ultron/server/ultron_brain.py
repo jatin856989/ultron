@@ -668,6 +668,8 @@ _GUARD_OUTRO = (
     "You can change your own code: when the user wants something added, changed or fixed in "
     "Ultron itself (a button, the desktop app, the HUD, your voice, your tools, how you behave), "
     "call self_dev action=start with their request; never say you can't change yourself. "
+    "When the user says you did something wrong and should fix yourself, action=fix with what "
+    "went wrong. "
     "Extra wishes for a change already started go in self_dev action=note. Every change "
     "already follows ponytail and the Karpathy guidelines (minimal, surgical). After a "
     "self_dev call, say what it returned in one or two sentences: no other offers, and "
@@ -1297,8 +1299,8 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
         return "Owner lock is on: only you can change me. Turn it off in Settings to allow this."
     if (
         name == "self_dev"
-        and args.get("action") in ("start", "go", "apply", "note")
-        and os.environ.get("ULTRON_SELF_DEV") != "1"
+        and args.get("action") in ("start", "fix", "go", "apply", "note")
+        and not _self_dev_on()
     ):  # experimental: Ultron changing its own code is opt-in
         return (
             "Changing my own code is switched off in this version. It's experimental; "
@@ -1391,7 +1393,35 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
         return f"Unknown tool {name}"
     except Exception as exc:
         logger.warning("Ultron tool %s failed: %s", name, exc)
-        return f"Tool failed: {exc}"
+        return f"Tool failed: {exc}{_own_fault(name, exc, said)}"
+
+
+def _self_dev_on() -> bool:
+    return os.environ.get("ULTRON_SELF_DEV") in ("1", "auto")
+
+
+def _own_fault(name: str, exc: Exception, said: str) -> str:
+    """Note a bug in Ultron's own code for "fix yourself"; what to tell the user about it."""
+    from ultron import owner_lock
+    from ultron.server import issues, self_dev
+
+    try:
+        issue = issues.note(name, exc, said)
+        if not issue or not _self_dev_on() or not owner_lock.allowed("self_dev"):
+            return ""
+        if self_dev.fix_alone(issue):
+            return (
+                "\nThis is a fault in your own code, and you have started repairing it in a "
+                "separate copy. Tell the user so in one sentence; they are asked before it "
+                "is used."
+            )
+        return (
+            "\nThis is a fault in your own code. Tell the user what didn't work, and that "
+            "you can repair it if they say 'fix yourself'."
+        )
+    except Exception:  # noting it is a bonus; never lose the answer over it
+        logger.warning("Couldn't note the fault", exc_info=True)
+        return ""
 
 
 _TEXT_CALL = re.compile(r"<function=([\w.-]+)>(.*?)</function>", re.S)
@@ -1528,8 +1558,11 @@ _TEXT_CALL_START = re.compile(r"<(tool_call|function=)")
 # A local LLM was measured slower than the cloud here (2.6 s vs 0.8 s to first
 # word on a GTX 1650), so plain pattern matching is the fast path. Patterns are
 # anchored to the whole sentence: anything longer or compound goes to the cloud.
+# \W without the vowel signs Hindi words end in: they aren't \w, and "करो" became "कर".
+_END = r"(?:(?![\u0900-\u0963\u0966-\u097f])\W)*"
 _FILLER = re.compile(
-    r"^\W*((hey|ok|okay)\s+)?(ultron\W+)?(please\s+|can you\s+|could you\s+)?|\W*(please|ultron|sir)?\W*$",
+    r"^\W*((hey|ok|okay)\s+)?(ultron\W+)?(please\s+|can you\s+|could you\s+)?"
+    rf"|{_END}(please|ultron|sir)?{_END}$",
     re.I,
 )
 _N = r"(\d{1,3})\s*(%|percent)?"
@@ -1543,6 +1576,42 @@ def _restart() -> str:
         return "Owner lock is on: only you can restart me. Turn it off in Settings to allow this."
     _RESTART["at"] = time.time()
     return "Restarting now. I'll be back in about thirty seconds."
+
+
+_QUIT = {"at": 0.0}  # the desktop app closes everything when this moves
+_DESKTOP_SEEN = {"at": 0.0}  # the desktop app's last question for events
+# "Ultron, quit", "I am saying you quit, not other things", "Ultron band ho jao": the model
+# answered these by offering Alt+F4, which closes whatever window is in front instead.
+# A bare "quit", or "shut down" without "yourself", could mean an app or the PC.
+_QUIT_ASKED = re.compile(
+    r"\W*(?:(?:hey|ok|okay|no|please|i(?:'m| am) (?:saying|telling you)(?: that)?)\W+)*(?:"
+    r"(?:ultron\W+)?you (?:can |should |must |have to |need to )?(?:please )?(?:quit|exit)"
+    r"(?: now)?"
+    r"|ultron\W+(?:please )?(?:quit|exit)(?: now)?"
+    r"|(?:ultron\W+)?(?:(?:can|could) you )?(?:please )?(?:"
+    r"(?:quit|exit|close|shut ?down|turn off|switch off) (?:yourself|ultron)"
+    r"|(?:shut|turn|switch) (?:yourself|ultron) (?:down|off))(?: now| completely)?"
+    r"|ultron (?:ko )?band (?:ho|kar|karo)(?: ?(?:ja|jao|jaao|do|do na))?"
+    r"|(?:ultron )?(?:khud|apne ?aap) ko band (?:karo|kar do|kar de)"
+    r"|ultron (?:को )?बंद (?:हो जाओ|हो जा|करो|कर दो)"
+    r"|(?:ultron )?(?:खुद|ख़ुद|अपने आप) को बंद (?:करो|कर दो)"
+    r")(?:\W+(?:please|ultron|sir|not (?:the )?other things?))*\W*",
+    re.I,
+)
+
+
+def _quit() -> str:
+    from ultron import owner_lock
+
+    if not owner_lock.allowed("quit"):
+        return "Owner lock is on: only you can close me. Turn it off in Settings to allow this."
+    if time.time() - _DESKTOP_SEEN["at"] > 15:
+        return (
+            "I was started without my desktop app, so I can't close myself. "
+            "Close the window I was started from."
+        )
+    _QUIT["at"] = time.time()
+    return "Shutting down. Open Start Ultron to bring me back."
 
 
 # Steps that change what's on screen; reads (desktop_elements, browser_read) carry page text.
@@ -1654,6 +1723,16 @@ def _pilot(on: bool) -> str:
     return pilot_mode.set_on(on)
 
 
+_FIX_SELF = re.compile(
+    r"(?:(?:hey|ok|okay|ultron|please|can you|could you|now)\W+)*(?:"
+    r"(?:fix|repair|heal|correct) (?:yourself|your ?self|your(?: own)? code)"
+    r"|(?:khud|apne ?aap) ko (?:theek|thik|sahi|fix|improve|repair)"
+    r" (?:kar ?lo|kar ?do|karo|kar)"
+    r"|(?:खुद|ख़ुद|अपने आप) को (?:ठीक|सही) (?:करो|कर लो|कर दो))"
+    r"(?![\w\u0900-\u097f])\W*",
+    re.I,
+)
+
 _INSTANT: list[tuple[re.Pattern[str], Any]] = [
     (
         re.compile(
@@ -1743,6 +1822,20 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
             re.I | re.S,
         ),
         lambda m: ("self_dev", {"action": "test"}),
+    ),
+    (
+        # "fix yourself", "khud ko theek karo", "fix yourself, you said everything twice"
+        re.compile(rf"{_FIX_SELF.pattern}.{{0,400}}", re.I | re.S),
+        lambda m: ("self_dev", {"action": "fix", "request": m.group(0)}),
+    ),
+    (
+        # not a bare "undo that": that is Ctrl+Z in some app
+        re.compile(
+            r"(undo|revert|take back|roll ?back) (your|ultron('s)?) (last |own |code )*"
+            r"(change|fix|update|repair)( to yourself)?( please)?[.!]?",
+            re.I,
+        ),
+        lambda m: ("self_dev", {"action": "undo"}),
     ),
     (
         # "Ultron, I want this feature inside of you: ...", "add X to yourself"
@@ -1919,6 +2012,8 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
 
 
 def _instant(conv: str, said: str) -> str | None:
+    if _QUIT_ASKED.fullmatch(said.strip()):  # the name matters here: before _FILLER
+        return _quit()
     text = _FILLER.sub("", said.strip())
     for pat, act in _INSTANT:
         m = pat.fullmatch(text)
@@ -1950,6 +2045,14 @@ def _instant(conv: str, said: str) -> str | None:
 # Speech recognizers (browser and Whisper) mishear these; fix them before the model sees them.
 # ponytail: a small regex list, grow it from what desktop.log / the HUD actually hears.
 _HEARD_FIXES = [
+    (  # its own name, where a name goes: "Haltron quit."
+        re.compile(
+            r"^(\W*(?:(?:hey|hi|hello|ok|okay)\W+)?)(?:h?[ae]ltron|altran|ultra ?on|ul ?tron"
+            r"|अल्ट्रॉन|अल्ट्रोन|अल्ट्रान|अल्ट्रौन)(?![\w\u0900-\u097f])",
+            re.I,
+        ),
+        r"\1Ultron",
+    ),
     (
         re.compile(
             r"\b(bug|buck|bag|bugs)\s+(boundary|boundaries|boundry|bunty)\b", re.I
@@ -2198,6 +2301,59 @@ def reply_stream(conv: str, messages: list[dict[str, Any]]):
             yield item
 
 
+_SENTENCE = re.compile(r".*?(?:[.!?।][\"')\]]*\s+|\n+)", re.S)
+
+
+class _Told:
+    """What this reply has said so far. A model that speaks, uses a tool and speaks again
+    often starts over with the same sentences, and Ultron said them twice."""
+
+    def __init__(self) -> None:
+        self.said: set[str] = set()  # sentences of the earlier rounds
+        self.now: list[str] = []  # and of this one: it may repeat itself on purpose
+        self.held = ""
+        self.before = self.spoke = False  # spoke in an earlier round, in this one
+
+    def add(self, text: str) -> str:
+        """The part of this round's text to say now."""
+        self.held += text
+        if not self.said:
+            return self._spaced(
+                text
+            )  # nothing to repeat: don't wait for whole sentences
+        out = ""
+        while m := _SENTENCE.match(self.held):
+            self.held = self.held[m.end() :]
+            out += self._new(m[0])
+        return self._spaced(out)
+
+    def end(self) -> str:
+        """The round is over: what is left of it to say."""
+        rest, self.held = self.held, ""
+        out = self._spaced(self._new(rest)) if self.said else ""
+        if not self.said:
+            self.now = [m[0] for m in _SENTENCE.finditer(rest + "\n")]
+        self.said |= {k for s in self.now if (k := self._key(s))}
+        self.now, self.before, self.spoke = [], self.before or self.spoke, False
+        return out
+
+    def _new(self, sentence: str) -> str:
+        if self._key(sentence) in self.said:
+            return ""
+        self.now.append(sentence)
+        return sentence
+
+    def _spaced(self, out: str) -> str:
+        gap = " " if out and self.before and not self.spoke else ""
+        self.spoke = self.spoke or bool(out)
+        return gap + out
+
+    @staticmethod
+    def _key(sentence: str) -> str:
+        words = re.findall(r"[^\W_]+", sentence.lower())
+        return " ".join(words) if len(words) > 2 else ""  # "Done." may come twice
+
+
 def reply_events(conv: str, messages: list[dict[str, Any]]):
     """Like reply_stream, but also yields small status dicts for the HUD orb.
 
@@ -2335,6 +2491,7 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
         }
     )
     nudged = shown = checked = False
+    told = _Told()
     rounds = 0
     # Repeat guard + checked "done" (from Open Skydive): PC actions whose result said
     # nothing changed. Doing one again is refused; a reply right after one is held
@@ -2369,7 +2526,9 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
                 ):  # a text tool call started mid-answer: hide it
                     muted = True
                     continue
-                yield delta
+                if out := told.add(delta):
+                    yield out
+                    shown = True
                 continue
             buf += delta
             # Hold a round that starts with "<" or a bare tool name: a call written as
@@ -2390,8 +2549,12 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
                 )
             ):
                 live = True
-                yield (" " if shown else "") + buf.lstrip()
-                shown = True
+                if out := told.add(buf.lstrip()):
+                    yield out
+                    shown = True
+        if out := told.end():
+            yield out
+            shown = True
         content = _thought_out(msg.get("content") or "")
         calls = (
             msg.get("tool_calls") or _text_tool_calls(content) or _bare_call(content)
@@ -2413,8 +2576,9 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
             # 'desktop_click {"id": 15} Done.': never speak a call written as text.
             text = re.sub(r"\b[a-z]+_[a-z_]+\s*\{[^{}]*\}\s*", "", text).strip()
             if not live and text and not text.startswith("<"):
-                yield (" " if shown else "") + text
-                shown = True
+                if out := told.add(text) + told.end():
+                    yield out
+                    shown = True
             # The model sometimes only *announces* an action ("Opening GitHub now",
             # "Done." with no tool used) and stops. Tell it once to actually do it.
             if not nudged and (
@@ -3534,6 +3698,8 @@ def ultron_events(
 
     if client == "hud" and listening:
         assistant_tools._HUD_LISTENING["at"] = _time.time()
+    if client == "desktop":
+        _DESKTOP_SEEN["at"] = _time.time()
     # A HUD tab that isn't listening leaves events for the desktop app to speak.
     take = client != "hud" or listening
     from ultron import owner_lock
@@ -3544,6 +3710,7 @@ def ultron_events(
         "hud_listening": hud_listening(),
         "look": sentinel_mode.look(),
         "restart_at": _RESTART["at"],
+        "quit_at": _QUIT["at"],
         "voice_setup_at": _VOICE_SETUP["at"],
         "vision_at": _VISION["at"],
         "vision_on": _VISION["on"],

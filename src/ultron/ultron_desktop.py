@@ -33,13 +33,14 @@ import sys
 import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
 import numpy as np
 
-from ultron import first_run, voice_id
+from ultron import first_run, self_undo, voice_id
 from ultron.core.paths import get_config_dir
 from ultron.server.browser_control import LINUX_BROWSERS
 
@@ -154,10 +155,13 @@ def _is_ultron(port: int) -> bool:
 
 
 def _is_hud(port: int) -> bool:
+    # Windows takes 2 s to say that nobody listens on a port, twice for "localhost";
+    # an app that does listen on this PC answers at once.
+    wait = httpx.Timeout(2, connect=0.3)
     try:
         return (
             "<title>Ultron</title>"
-            in httpx.get(f"http://localhost:{port}/", timeout=2).text
+            in httpx.get(f"http://localhost:{port}/", timeout=wait).text
         )
     except httpx.HTTPError:
         return False
@@ -982,6 +986,12 @@ def _hud_window() -> int:
     return found[0] if found else 0
 
 
+def close_hud() -> None:
+    """Close Ultron's own window, if it is open."""
+    if hwnd := _hud_window():
+        ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+
+
 _HUD_LAUNCH_LOCK = threading.Lock()
 
 
@@ -1043,7 +1053,11 @@ def open_hud() -> None:
             for _ in range(120):
                 env = os.environ.get("ULTRON_HUD_PORT", "")
                 ports = [int(env)] if env.isdigit() else range(5173, 5183)
-                port = next((p for p in ports if _is_hud(p)), None)
+                # All at once: one by one, a HUD that came up a moment after the first
+                # look was only found when the other nine had been tried.
+                with ThreadPoolExecutor(len(ports)) as pool:
+                    found = zip(ports, pool.map(_is_hud, ports))
+                port = next((p for p, ours in found if ours), None)
                 if port:
                     url = f"http://localhost:{port}/ultron?app=1"  # app=1: the page can float
                     break
@@ -1247,6 +1261,10 @@ class Widget:
         self.menu = tk.Menu(self.win, tearoff=0)
         self.menu.add_command(label="Open Ultron", command=open_hud)
         self.menu.add_command(label="Hide this widget", command=app.toggle_widget)
+        self.menu.add_separator()
+        self.menu.add_command(
+            label="Quit Ultron", command=lambda: app.quit(app.icon, None)
+        )
         for ev, fn in (
             ("<ButtonPress-1>", self._down),
             ("<B1-Motion>", self._drag),
@@ -1463,6 +1481,9 @@ class UltronApp:
                 }
                 if d.get("restart_at", 0) > self.started:  # "Ultron, restart yourself"
                     self._restart()
+                if d.get("quit_at", 0) > self.started:  # "Ultron, quit"
+                    self._quit_when_said(d["quit_at"])
+                    return
                 if self.mode_checked < time.time() - 30:
                     self.mode_checked = time.time()
                     self._read_mode()
@@ -1477,6 +1498,15 @@ class UltronApp:
                 pass
             # the float and Pilot's pill follow quickly
             time.sleep(1 if vision or self.pilot else 2)
+
+    def _quit_when_said(self, asked: float) -> None:
+        """Close Ultron on request, after its last words. The window plays its own
+        sound and fetches it from the server, so it gets a few seconds for that."""
+        end = asked + (8 if self.hud_listening else 2)
+        while time.time() < end or (self.mouth.speaking and time.time() < asked + 15):
+            time.sleep(0.2)
+        log.info("Quitting on request")
+        self.quit(self.icon, None)
 
     def _restart(self) -> None:
         """Finish speaking, stop the services this app started, and exit: the watchdog
@@ -1599,6 +1629,7 @@ class UltronApp:
 
     def quit(self, icon, _item) -> None:
         self.mouth.stop()
+        close_hud()  # without its server the window is only an error page
         stop_services()
         self.done = True
         icon.stop()
@@ -1621,6 +1652,10 @@ class UltronApp:
             # No brain to talk to: listening would only fail. Stay in the tray so the
             # user sees the problem and can Quit; the details are in desktop.log.
             log.error("Ultron isn't running: %s", "; ".join(problems) or "no server")
+            if self_undo.on_trial():  # its own change did this: the watchdog undoes it
+                stop_services()
+                stop_server()
+                os._exit(4)
             self.set_state("failed")
             self.notify(
                 (problems[0] if problems else "The Ultron server isn't running")
@@ -1633,7 +1668,12 @@ class UltronApp:
         self.set_state("idle")
         threading.Thread(target=self._events, daemon=True, name="ultron-events").start()
         threading.Thread(target=self.ears.run, daemon=True, name="ultron-ears").start()
-        self.mouth.say("Ultron online.")
+        self_undo.passed()
+        self.mouth.say(
+            "Ultron online. My last change kept me from starting, so I took it back."
+            if os.environ.get("ULTRON_UNDID")
+            else "Ultron online."
+        )
 
     def run(self) -> None:
         import pystray
@@ -1665,10 +1705,16 @@ def watchdog() -> None:
     """
     args = [a for a in sys.argv[1:] if a != "--child"]
     crashes: list[float] = []
+    undid = False
     while True:
-        rc = subprocess.call(
-            [sys.executable, "-m", "ultron.ultron_desktop", "--child", *args]
+        child = subprocess.Popen(
+            [sys.executable, "-m", "ultron.ultron_desktop", "--child", *args],
+            env={**os.environ, "ULTRON_UNDID": "1"} if undid else None,
         )
+        undid = bool(self_undo.on_trial()) and self_undo.judge(child)
+        rc = child.wait()
+        if undid:  # a change of its own is out again: start the code from before it
+            continue
         if rc == 0:
             return
         now = time.time()

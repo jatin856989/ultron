@@ -62,7 +62,8 @@ const STOPPED_ON = [
   'и или но что чтобы в на с для к', // Russian
   'і й або але що щоб', // Ukrainian
   've veya ama için ile', // Turkish
-  'और या लेकिन', // Hindi
+  'और या लेकिन को का के क्योंकि अगर', // Hindi
+  'aur lekin agar kyunki matlab ko ka', // Hindi in Latin letters; "ke", "mein" also end sentences
 ].join(' ').replace(/ /g, '|');
 // \b only knows a-z, so the word's start is spelled out
 const UNFINISHED = new RegExp(`(?:^|[^\\p{L}\\p{M}])(?:${STOPPED_ON})[^\\p{L}\\p{M}\\p{N}]*$`, 'iu');
@@ -82,6 +83,11 @@ export function firstClause(text: string): string {
 /** How long to stay quiet before a finished sentence is answered: well under the pause
  *  set in Settings, which stays the limit for one that sounds unfinished. */
 export const finishedPauseMs = (pauseMs: number): number => Math.max(500, pauseMs * 0.4);
+
+/** How long to wait after the browser's recognizer last wrote something. Its final text has
+ *  punctuation in Edge; words it is still changing (`interim`) always get the full pause. */
+export const browserPauseMs = (final: string, interim: string, pauseMs: number): number =>
+  !interim.trim() && soundsFinished(final) ? Math.min(pauseMs, finishedPauseMs(pauseMs)) : pauseMs;
 
 /** Runs one job at a time. `run` starts at once when nothing is running, and otherwise
  *  waits its turn; check `busy` first for a job that isn't worth queueing. */

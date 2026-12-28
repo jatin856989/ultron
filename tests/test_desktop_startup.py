@@ -162,9 +162,11 @@ class FakeApp:
 
 
 @pytest.fixture
-def boot(monkeypatch):
+def boot(monkeypatch, tmp_path):
     """UltronApp._boot on a FakeApp, with services and threads faked."""
     state = {"problems": [], "server_up": True, "started_threads": []}
+    monkeypatch.setattr(ultron_desktop.self_undo, "TRIAL", tmp_path / "trial.json")
+    monkeypatch.delenv("ULTRON_UNDID", raising=False)
 
     def ensure_services():
         if isinstance(state["problems"], Exception):
@@ -194,6 +196,31 @@ def test_boot_goes_online_when_the_server_is_up(boot):
     assert app.states == ["starting", "idle"] and app.notes == []
     assert boot["started_threads"] == ["ultron-events", "ultron-ears"]
     assert app.spoken == ["Ultron online."]
+
+
+def test_boot_proves_a_change_of_its_own(boot, monkeypatch):
+    ultron_desktop.self_undo.put_on_trial("abc")
+    boot["run"]()
+    assert not ultron_desktop.self_undo.on_trial()
+
+    monkeypatch.setenv("ULTRON_UNDID", "1")  # the watchdog took the change back
+    boot["run"]()
+    assert "so I took it back" in boot["app"].spoken[-1]
+
+
+def test_boot_leaves_a_change_that_broke_the_server_to_the_watchdog(boot, monkeypatch):
+    ultron_desktop.self_undo.put_on_trial("abc")
+    boot["server_up"] = False
+    for stop in ("stop_services", "stop_server"):
+        monkeypatch.setattr(ultron_desktop, stop, lambda: None)
+
+    def leave(code):
+        raise SystemExit(code)
+
+    monkeypatch.setattr(ultron_desktop.os, "_exit", leave)
+    with pytest.raises(SystemExit) as left:
+        boot["run"]()
+    assert left.value.code != 0 and ultron_desktop.self_undo.on_trial() == "abc"
 
 
 def test_boot_goes_online_and_says_what_is_missing(boot):

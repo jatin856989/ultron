@@ -33,21 +33,21 @@ def test_only_short_lines_are_kept(monkeypatch):
 
 @pytest.fixture
 def edge(monkeypatch):
-    """Edge TTS, played by the test: the Hindi voice refuses Hindi in Latin letters."""
+    """Edge TTS, played by the test: the Hindi voice refuses text with Latin letters."""
     from edge_tts.exceptions import NoAudioReceived
 
     asked = []
 
-    def speak(text, voice):
+    def speak(text, voice, pitch=v.PITCH):
         asked.append(voice)
-        if voice == v.HINDI_VOICE and text.isascii():
+        if voice == v.HINDI_VOICE and any(c.isascii() and c.isalpha() for c in text):
             raise NoAudioReceived("No audio was received.")
         return v.wav_bytes(np.full(SR // 4, 0.5, np.float32), SR)
 
     monkeypatch.setattr(v, "_edge", speak)
-    v._hinglish_refused.clear()
+    for refused in (v._hinglish_refused, v._mixed_refused):
+        monkeypatch.setattr(refused, "_flag", False)
     yield asked
-    v._hinglish_refused.clear()
 
 
 def test_hinglish_is_still_spoken_when_the_hindi_voice_refuses(edge):
@@ -60,8 +60,27 @@ def test_hinglish_is_still_spoken_when_the_hindi_voice_refuses(edge):
 
 def test_devanagari_keeps_the_hindi_voice(edge):
     v._hinglish_refused.set()
+    v._mixed_refused.set()
     v._synth("हाँ सर, आपका काम हो गया है।", None)
     assert edge == [v.HINDI_VOICE]
+
+
+def test_hindi_with_an_english_word_gets_a_voice_that_reads_both(edge):
+    for _ in range(2):
+        audio, _ = v._synth("Rohit को WhatsApp पर बता दिया है।", None)
+        assert len(audio)
+    assert edge == [v.HINDI_VOICE, v.SPARE_HINDI_VOICE, v.SPARE_HINDI_VOICE]
+    assert not v._hinglish_refused.is_set()
+
+
+def test_a_lost_connection_does_not_change_the_voice(monkeypatch):
+    def offline(text, voice, pitch=v.PITCH):
+        raise TimeoutError
+
+    monkeypatch.setattr(v, "_edge", offline)
+    with pytest.raises(TimeoutError):
+        v._synth("Rohit को WhatsApp पर बता दिया है।", None)
+    assert not v._mixed_refused.is_set()
 
 
 def test_the_villain_is_deeper_and_never_clips(monkeypatch):

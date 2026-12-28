@@ -1,46 +1,74 @@
-"""Self-dev (experimental, phase 0): Ultron changes its own code when you ask.
+"""Self-dev (experimental): Ultron changes its own code when you ask, or repairs itself.
 
-You ask for a feature; a planner model reads the code and writes a short plan;
-Ultron reads it to you and waits. Only your own "go" starts the coding. A coder
-model then works in a separate git worktree on its own branch (never the running
-copy), following AGENTS.md. Ultron runs its own checks (protected files, ruff, the
-tests it touched), commits on that branch and tells you what happened. Phase 0
-never pushes or merges.
+You ask for a feature, or say "fix yourself" after something failed (see issues.py).
+A planner model reads the code and writes a short plan; Ultron reads it to you and
+waits. Only your own "go" starts the coding. A coder model then works in a separate git
+worktree on its own branch (never the running copy), following AGENTS.md. Ultron runs
+its own checks (protected files, ruff, the tests of what changed, a trial start),
+commits on that branch and tells you what happened. Only your own "apply" merges it;
+"undo your last change" takes it out again (self_undo.py). It never pushes.
 
-The agent is Claude Code run headless against OmniRoute (Anthropic-format endpoint),
-in its own config folder, so it never sees the user's Claude login or settings.
+ULTRON_SELF_DEV=1 switches this on. With "auto" it repairs its own faults without
+waiting for your "go"; "apply" always stays yours.
+
+The agent is Claude Code run headless. By default it uses OmniRoute (Anthropic-format
+endpoint) in its own config folder, so it never sees the user's Claude login or
+settings. ULTRON_DEV_AGENT=claude uses that login instead, still without the user's
+settings, hooks and MCP servers; the work then counts towards their Claude plan.
 ponytail: one job at a time; a queue when anyone needs two.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
+from ultron import self_undo
 from ultron.core.paths import get_config_dir
 from ultron.core.utils import open_path
 
 REPO = Path(__file__).resolve().parents[3]
 HOME = get_config_dir() / "self-dev"
-PLANNER = os.environ.get("ULTRON_DEV_PLANNER", "nvidia/moonshotai/kimi-k3.1-pro")
-CODER = os.environ.get("ULTRON_DEV_CODER", "nvidia/minimaxai/minimax-m3.1-flash")
+OWN_LOGIN = os.environ.get("ULTRON_DEV_AGENT", "").strip().lower() == "claude"
+PLANNER = os.environ.get("ULTRON_DEV_PLANNER") or (
+    "sonnet" if OWN_LOGIN else "nvidia/moonshotai/kimi-k3.1-pro"
+)
+CODER = os.environ.get("ULTRON_DEV_CODER") or (
+    "sonnet" if OWN_LOGIN else "nvidia/minimaxai/minimax-m3.1-flash"
+)
+BUDGET_USD = os.environ.get("ULTRON_DEV_BUDGET") or "3"  # per run; a job has 3 to 5
+AUTO_PER_DAY = 3  # repairs it may start by itself
 OMNIROUTE = os.environ.get("ULTRON_DEV_GATEWAY", "http://127.0.0.1:20128")
 # The real binary, not the npm .cmd shim: a request passed through cmd.exe could inject.
-CLAUDE = os.environ.get("ULTRON_DEV_CLAUDE") or str(
+_CLAUDE_PLACES = (
     Path(os.environ.get("APPDATA", ""))
-    / "npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+    / "npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+    Path.home() / ".local/bin/claude.exe",
+    Path.home() / ".local/bin/claude",
 )
-# The agent may never change its own rules, the checks, CI, licences or lockfiles.
+CLAUDE = os.environ.get("ULTRON_DEV_CLAUDE") or next(
+    (str(p) for p in _CLAUDE_PLACES if p.is_file()), ""
+)
+# The agent may never change its own rules, the checks and what they run on, the undo,
+# who counts as the owner, CI, licences or lockfiles.
 PROTECTED = re.compile(
-    r"^(AGENTS\.md|scripts/regress\.py|\.github/|src/ultron/server/self_dev\.py"
-    r"|LICENSE|NOTICE|uv\.lock|.*package-lock\.json|.*\.env)"
+    r"^(AGENTS\.md|CLAUDE\.md|\.claude/|\.git|scripts/regress\.py"
+    r"|src/ultron/(server/(self_dev|issues|ultron_safety)|self_undo|owner_lock|voice_id)\.py"
+    r"|tests/(.*/)?conftest\.py|tests/test_(self_|owner_lock)|pyproject\.toml"
+    r"|LICENSE|NOTICE|uv\.lock|.*package-lock\.json|(.*/)?package\.json|.*\.env)"
 )
+_SECRET = re.compile(r"(^|_)(KEY|TOKEN|PASSWORD|PASSWD|SECRET|CREDENTIALS?)S?$", re.I)
 # Only the user's own words can approve: a model or a web page can't say "go" for them.
 _GO = re.compile(r"\b(go|go ahead|yes|approve[d]?|proceed|do it|start coding)\b", re.I)
 
@@ -52,6 +80,8 @@ TOOLS = [
             "description": (
                 "Change Ultron's own code (experimental). action=start with the "
                 "feature the user wants in Ultron itself: plans it, reads it out. "
+                "action=fix when the user wants you to repair yourself after something "
+                "went wrong (request = what went wrong, in their words). "
                 "action=go only when the user just approved that plan. action=status "
                 "for progress of coding or self test, action=stop to cancel, "
                 "action=test "
@@ -59,7 +89,8 @@ TOOLS = [
                 "self-test report, action=list says what the self test checks, "
                 "action=syscheck scores the PC and Ultron's health, "
                 "action=apply merges a "
-                "finished change into the running code (only when the user says apply)."
+                "finished change into the running code (only when the user says so), "
+                "action=undo takes your last own change out again."
             ),
             "parameters": {
                 "type": "object",
@@ -68,6 +99,7 @@ TOOLS = [
                         "type": "string",
                         "enum": [
                             "start",
+                            "fix",
                             "go",
                             "status",
                             "stop",
@@ -76,6 +108,7 @@ TOOLS = [
                             "list",
                             "syscheck",
                             "apply",
+                            "undo",
                             "note",
                         ],
                     },
@@ -93,7 +126,8 @@ SKILLS = Path.home() / ".claude" / "skills"  # the user's ponytail / Karpathy sk
 
 def _rules(*skills: str) -> str:
     """AGENTS.md plus the named skills, when this machine has them."""
-    parts = [(REPO / "AGENTS.md").read_text(encoding="utf-8")]
+    f = REPO / "AGENTS.md"
+    parts = [f.read_text(encoding="utf-8")] if f.exists() else []
     for name in skills:
         f = SKILLS / name / "SKILL.md"
         if f.exists():
@@ -117,8 +151,10 @@ def _load() -> None:
         saved = json.loads(_SAVED.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
-    if saved.get("state") in ("awaiting_go", "done", "failed", "applied"):
+    if saved.get("state") in ("awaiting_go", "done", "failed", "applied", "undone"):
         _job.update(saved, dir=Path(saved["dir"]))  # mid-run jobs died with the restart
+        if saved["state"] == "applied" and os.environ.get("ULTRON_UNDID"):
+            _job["state"] = "undone"  # by the watchdog: Ultron didn't start with it
 
 
 def _say(text: str) -> None:
@@ -128,13 +164,83 @@ def _say(text: str) -> None:
     assistant_tools.push_event("selfdev", text)
 
 
-def _git(*args: str, cwd: Path = REPO) -> str:
-    out = subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8"
+def _git(*args: str, cwd: Path | None = None) -> str:
+    return self_undo.git(*args, cwd=cwd or REPO)
+
+
+def _env(wt: Path) -> dict[str, str]:
+    """What code from the worktree runs with: its own source, none of the user's secrets
+    and an empty config folder instead of theirs."""
+    private = set()
+    try:  # everything in the user's keys file: a calendar link opens their calendar too
+        keys = (get_config_dir() / "cloud-keys.env").read_text(encoding="utf-8")
+        private = set(re.findall(r"^\s*(?:export\s+)?(\w+)\s*=", keys, re.M))
+    except (OSError, UnicodeError):
+        pass
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in private and not _SECRET.search(k)
+    }
+    home = wt.parent / f"{wt.name}-home"
+    home.mkdir(parents=True, exist_ok=True)
+    env.update(
+        PYTHONPATH=str(wt / "src"),  # tests import this checkout, not the running one
+        PYTHONDONTWRITEBYTECODE="1",
+        OPENJARVIS_HOME=str(home),
     )
-    if out.returncode:
-        raise RuntimeError(out.stderr.strip()[:300])
-    return out.stdout
+    return env
+
+
+def _agent_env(wt: Path, model: str) -> dict[str, str]:
+    env = _env(wt)
+    for k in [k for k in env if k.startswith(("ANTHROPIC", "CLAUDE"))]:
+        if k != "CLAUDE_CONFIG_DIR":  # where the user's login may be
+            env.pop(k)  # only what is set here decides where the requests go
+    env["DISABLE_TELEMETRY"] = "1"
+    if not OWN_LOGIN:
+        env.update(
+            ANTHROPIC_BASE_URL=OMNIROUTE,
+            ANTHROPIC_AUTH_TOKEN="omniroute",
+            ANTHROPIC_MODEL=model,
+            ANTHROPIC_SMALL_FAST_MODEL=model,
+            CLAUDE_CONFIG_DIR=str(HOME / "claude-config"),
+        )
+    return env
+
+
+def _agent_args(model: str) -> list[str]:
+    """With the user's own login: none of their settings, hooks, skills or MCP servers,
+    files only inside the worktree, and a limit on what one run may use."""
+    if not OWN_LOGIN:
+        return []
+    return [
+        "--restricted",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+        "--model",
+        model,
+        "--max-budget-usd",
+        BUDGET_USD,
+    ]
+
+
+def _cannot_code() -> str:
+    """Why no coding agent can run here, in plain words, or ''."""
+    if not CLAUDE or not Path(CLAUDE).is_file():
+        return "I need Claude Code on this PC to change my code, and I can't find it."
+    if not OWN_LOGIN:
+        try:
+            urllib.request.urlopen(f"{OMNIROUTE}/v1/models", timeout=3).close()
+        except urllib.error.HTTPError:
+            pass  # any answer means it is up
+        except OSError:
+            return (
+                "My coding models aren't reachable: OmniRoute isn't running. "
+                "ULTRON_DEV_AGENT=claude lets me use your Claude Code login instead."
+            )
+    return ""
 
 
 def _kill(proc: subprocess.Popen) -> None:
@@ -148,43 +254,30 @@ def _kill(proc: subprocess.Popen) -> None:
 def _claude(
     prompt: str, model: str, tools: str, allowed: str, timeout: int, rules: str
 ) -> str:
-    """One headless Claude Code run inside the job's worktree, on an OmniRoute model."""
+    """One headless Claude Code run inside the job's worktree. `allowed` names commands
+    only: reading and editing need no permission inside the worktree, and naming those
+    tools would allow them everywhere on this PC."""
     wt = _job["dir"]
-    env = {
-        **os.environ,
-        "ANTHROPIC_BASE_URL": OMNIROUTE,
-        "ANTHROPIC_AUTH_TOKEN": "omniroute",
-        "ANTHROPIC_MODEL": model,
-        "ANTHROPIC_SMALL_FAST_MODEL": model,
-        "CLAUDE_CONFIG_DIR": str(HOME / "claude-config"),
-        "DISABLE_TELEMETRY": "1",
-        "PYTHONPATH": str(
-            wt / "src"
-        ),  # tests import this checkout, not the running one
-    }
-    for k in [k for k in env if k.endswith(("_API_KEY", "_TOKEN", "_PASSWORD"))]:
-        if k != "ANTHROPIC_AUTH_TOKEN":
-            env.pop(k)  # the agent never sees the user's secrets
-    # Fixed argv, no shell: the prompt is one argument, never parsed by a shell.
+    # Fixed argv, no shell. The prompt goes in by stdin: a diff to review can be longer
+    # than a Windows command line may be.
     proc = subprocess.Popen(  # nosemgrep
         [  # nosemgrep
             CLAUDE,
+            *_agent_args(model),
             "-p",
-            prompt,
             "--append-system-prompt",
             rules,
             "--permission-mode",
             "acceptEdits",
             "--tools",
             tools,
-            "--allowedTools",
-            allowed,
+            *(["--allowedTools", allowed] if allowed else []),
             "--max-turns",
             "40",  # a cheap model can loop: cap it
         ],
         cwd=wt,
-        env=env,
-        stdin=subprocess.DEVNULL,  # else it waits 3 s for piped input
+        env=_agent_env(wt, model),
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,  # gateway/model warnings must not be read aloud
         text=True,
@@ -192,50 +285,173 @@ def _claude(
     )
     _job["proc"] = proc
     try:
-        out, _ = proc.communicate(timeout=timeout)
+        out, _ = proc.communicate(prompt, timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill(proc)
         raise RuntimeError(f"the agent ran past {timeout // 60} minutes") from None
     if _job.get("state") == "stopped":
         raise RuntimeError("stopped")
+    if proc.returncode or not out.strip():
+        # Its words can hold anything it read; only the usual causes are said aloud.
+        why = re.search(r"log ?in|limit|budget|max turns|credit|quota", out or "", re.I)
+        about = f" ({why[0].lower()})" if why else ""
+        raise RuntimeError(f"the coding agent gave up{about}")
     return out.strip()
+
+
+PY = str(REPO / ".venv" / "Scripts" / "python.exe")
+
+
+def _ruff() -> list[str]:
+    exe = REPO / ".venv" / "Scripts" / "ruff.exe"
+    return [str(exe)] if exe.exists() else ["uvx", "ruff"]
+
+
+def _pytest(tests: list[str], cwd: Path, src: Path) -> tuple[set[str], str]:
+    """The test functions that fail in this copy, and pytest's last line."""
+    r = subprocess.run(
+        [PY, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-rfE", *tests],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**_env(_job["dir"]), "PYTHONPATH": str(src)},
+        timeout=1800,
+    )
+    failed = set(re.findall(r"^(?:FAILED|ERROR) ([^\s\[]+)", r.stdout, re.M))
+    last = (r.stdout.strip().splitlines() or ["no output"])[-1].strip("= ")
+    if r.returncode and not failed:
+        failed = {last}  # it didn't even start
+    return failed, last
+
+
+def _tests_of(wt: Path, py: list[str]) -> list[str]:
+    """The changed tests, and those that import a module that changed."""
+    names = {Path(f).stem for f in py if f.startswith("src/")} - {"__init__"}
+    found = {f for f in py if re.match(r"tests/(.*/)?test_[^/]+$", f)}
+    for f in (wt / "tests").rglob("test_*.py") if names else ():
+        text = f.read_text(encoding="utf-8", errors="replace")
+        if any(n in text for n in names) and names & _imported(text):
+            found.add(f.relative_to(wt).as_posix())
+    return sorted(found)
+
+
+def _imported(text: str) -> set[str]:
+    """Every name in the import statements of a file."""
+    parts: set[str] = set()
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return parts
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for name in [
+                getattr(node, "module", "") or "",
+                *(a.name for a in node.names),
+            ]:
+                parts.update(name.split("."))
+    return parts
+
+
+def _starts(wt: Path) -> str:
+    """Start this copy's desktop module and server beside the running one, without the
+    user's keys. '' when both come up, else what didn't."""
+    env = {**_env(wt), "ULTRON_PROVIDER": "nvidia", "NVIDIA_API_KEY": "trial-start"}
+    r = subprocess.run(
+        [PY, "-c", "import ultron.ultron_desktop"], cwd=wt, env=env, capture_output=True
+    )
+    if r.returncode:
+        return "the desktop app"
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    with open(wt.parent / f"{wt.name}-start.log", "wb") as out:
+        proc = subprocess.Popen(  # nosemgrep
+            [PY, "-m", "ultron.cli", "serve", "--port", str(port)],
+            cwd=wt,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=out,
+        )
+        try:
+            end = time.time() + 180
+            while time.time() < end and proc.poll() is None:
+                try:
+                    url = f"http://127.0.0.1:{port}/health"
+                    urllib.request.urlopen(url, timeout=3).close()
+                    return ""
+                except OSError:
+                    time.sleep(1)
+            return "the server"
+        finally:
+            _kill(proc)
+
+
+def _window_ok(wt: Path) -> list[str]:
+    """Type-check and test the window's code. Returns what failed."""
+    ours, theirs = REPO / "frontend/node_modules", wt / "frontend/node_modules"
+    if os.name != "nt" or not ours.exists() or not (node := shutil.which("node")):
+        return ["window code could not be checked"]
+    import _winapi
+
+    _winapi.CreateJunction(str(ours), str(theirs))
+    bad = []
+    try:
+        for name, cmd in (
+            ("window types", ["node_modules/typescript/bin/tsc", "--noEmit"]),
+            ("window tests", ["node_modules/vitest/vitest.mjs", "run"]),
+        ):
+            r = subprocess.run(
+                [node, *cmd], cwd=wt / "frontend", env=_env(wt), capture_output=True
+            )
+            if r.returncode:
+                bad.append(name)
+    finally:
+        os.rmdir(theirs)  # the link only, never what it points to
+    return bad
 
 
 def _checks(wt: Path) -> tuple[bool, list[str]]:
     """Ultron's own gate: it never takes the agent's word that the change is fine."""
+    if base := _job.get("base"):  # commits the agent made itself are checked as well
+        _git("reset", "-q", "--soft", base, cwd=wt)
     changed = [
         line[3:].strip().strip('"')
-        for line in _git("status", "--porcelain", "-uall", cwd=wt).splitlines()
+        for line in _git(
+            "status", "--porcelain", "-uall", "--no-renames", cwd=wt
+        ).splitlines()
     ]
     notes, ok = [f"Changed: {', '.join(changed) or 'nothing'}."], bool(changed)
     bad = [f for f in changed if PROTECTED.match(f)]
     if bad:
         return False, notes + [f"Refused: it touched protected files {bad}."]
     py = [f for f in changed if f.endswith(".py") and (wt / f).exists()]
-    py_exe = str(REPO / ".venv" / "Scripts" / "python.exe")
     if py:
         for cmd in (["check"], ["format", "--check"]):
             r = subprocess.run(
-                ["uvx", "ruff", *cmd, *py], cwd=wt, capture_output=True, text=True
+                [*_ruff(), *cmd, *py], cwd=wt, capture_output=True, text=True
             )
             ok &= r.returncode == 0
             notes.append(f"ruff {cmd[0]}: {'pass' if not r.returncode else 'FAIL'}")
-    tests = [f for f in py if f.startswith("tests/")]
-    if tests:
-        r = subprocess.run(
-            [py_exe, "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests],
-            cwd=wt,
-            capture_output=True,
-            text=True,
-            env={**os.environ, "PYTHONPATH": str(wt / "src")},
-        )
-        ok &= r.returncode == 0
-        tail = (r.stdout.strip().splitlines() or ["?"])[-1]
-        notes.append(f"tests: {tail}")
-    else:
+    if not any(f.startswith("tests/") for f in py):
         notes.append("No test was added or changed.")
+    if tests := _tests_of(wt, py):
+        failed, last = _pytest(tests, wt, wt / "src")
+        old = {f for t in failed if (REPO / (f := t.split("::")[0])).is_file()}
+        if old:  # a test that also fails without the change is not its fault
+            failed -= _pytest(sorted(old), REPO, REPO / "src")[0]
+        ok &= not failed
+        notes.append(f"tests: {'FAIL, ' if failed else ''}{last}.")
     if any(f.startswith("frontend/") for f in changed):
-        notes.append("Frontend files changed: not type-checked in phase 0.")
+        bad = _window_ok(wt)
+        ok &= not bad
+        notes.append(f"window: {', '.join(bad) + ' FAIL' if bad else 'pass'}.")
+    if ok and py:
+        dead = _starts(wt)
+        ok = not dead
+        notes.append(f"trial start: {dead + ' did not come up' if dead else 'pass'}.")
     return ok, notes
 
 
@@ -247,10 +463,12 @@ def _plan() -> None:
         "No code blocks: this is read aloud.",
         PLANNER,
         tools="Read,Grep,Glob",
-        allowed="Read,Grep,Glob",
+        allowed="",
         timeout=600,
         rules=_rules("karpathy-guidelines", "ponytail"),
     )
+    if _job.get("auto"):  # a repair it started itself, in its own copy: no "go" needed
+        return _build()
     _job["state"] = "awaiting_go"
     plan = _job["plan"][:900]
     plan = plan[: plan.rfind(".") + 1] or plan  # end on a whole sentence
@@ -269,7 +487,7 @@ def _review(wt: Path) -> str:
         f"line, then at most 5 numbered fixes.\n\n{diff}",
         REVIEWER,
         tools="Read,Grep,Glob",
-        allowed="Read,Grep,Glob",
+        allowed="",
         timeout=900,
         rules=_rules("karpathy-guidelines", "ponytail", "ponytail-review"),
     )
@@ -277,7 +495,7 @@ def _review(wt: Path) -> str:
 
 def _build() -> None:
     wt = _job["dir"]
-    py_exe = (REPO / ".venv" / "Scripts" / "python.exe").as_posix()
+    py_exe, ruff = Path(PY).as_posix(), " ".join(_ruff()).replace("\\", "/")
     task = f"Implement this change: {_job['request']}\n\nAgreed plan:\n{_job['plan']}"
     for round_ in range(2):  # code, review, one round of fixes, review again
         _job["state"] = "coding"
@@ -286,11 +504,12 @@ def _build() -> None:
             f"it with: {py_exe} -m pytest -q -p no:cacheprovider <test file> "
             "(PYTHONPATH already points here; never edit sys.path). Run only that "
             "test file, never the whole suite: Ultron runs the rest of the checks "
-            "itself. Finish with a 3-line summary.",
+            f"itself. Format and lint what you changed with {ruff} format <files> and "
+            f"{ruff} check <files>. Finish with a 3-line summary.",
             CODER,
             tools="Read,Edit,Write,Grep,Glob,Bash",
             allowed=(
-                "Read,Edit,Write,Grep,Glob,Bash(uvx ruff:*),"
+                f"Bash({ruff}:*),"
                 f"Bash({py_exe} -m pytest -q -p no:cacheprovider tests/test_:*)"
             ),
             timeout=1500,
@@ -307,6 +526,8 @@ def _build() -> None:
     approved = _job["review"].lstrip().upper().startswith("APPROVE")
     _job["state"] = "checking"
     ok, notes = _checks(wt)
+    if _job["state"] == "stopped":
+        return
     notes.append("Reviewer approved." if approved else "Reviewer still wants changes.")
     _job["checks"] = notes
     if ok:
@@ -315,7 +536,12 @@ def _build() -> None:
     _job["state"] = "done" if ok and approved else "failed"
     _say(
         f"{'Done' if ok and approved else 'Finished, but it is not ready'}. "
-        f"{' '.join(notes)} It's on branch {_job['branch']}, not pushed."
+        f"{' '.join(notes[1:])} "
+        + (
+            "Say apply it to put it in my running code."
+            if ok and approved
+            else f"It stays on branch {_job['branch']}; my running code is unchanged."
+        )
     )
 
 
@@ -323,13 +549,17 @@ def _run(step) -> None:
     try:
         step()
     except Exception as exc:
+        if isinstance(exc, subprocess.TimeoutExpired):
+            exc = RuntimeError("one of my checks never finished")
         if _job.get("state") != "stopped":
             _job["state"] = "failed"
             _job["error"] = str(exc)
             _say(f"Self-dev stopped: {exc}")
 
 
-def start(request: str) -> str:
+def start(request: str, auto: bool = False) -> str:
+    if why := _cannot_code():
+        return why
     with _lock:
         if _job.get("state") in (
             "planning",
@@ -339,6 +569,11 @@ def start(request: str) -> str:
             "checking",
         ):
             return "I'm already working on one change. Ask for its status, or stop it."
+        if _git("status", "--porcelain", "--untracked-files=no").strip():
+            return (
+                "My code has changes that aren't committed yet, so I couldn't add mine "
+                "afterwards. Commit them first."
+            )
         jid = time.strftime("%Y%m%d-%H%M%S")
         slug = re.sub(r"[^a-z0-9]+", "-", request.lower())[:30].strip("-") or "change"
         wt = HOME / "jobs" / jid
@@ -353,9 +588,52 @@ def start(request: str) -> str:
             branch=branch,
             state="planning",
             at=time.time(),
+            base=_git("rev-parse", "HEAD").strip(),
+            auto=auto,
         )
     threading.Thread(target=_run, args=(_plan,), daemon=True, name="self-dev").start()
     return "Planning that change now; I'll read you the plan in a minute or two."
+
+
+def fix(told: str) -> str:
+    """ "Fix yourself": from the user's description, or the last fault it noticed."""
+    from ultron.server import issues, ultron_brain
+
+    told = ultron_brain._FIX_SELF.sub("", told).strip()
+    described = len(told.split()) > 2  # more than "that problem"
+    issue = issues.latest(within_s=600 if described else issues.MAX_AGE_S)
+    if not described and not issue:
+        return (
+            "I haven't caught a fault in my own code. Tell me what went wrong, like "
+            "'fix yourself, you said everything twice', and I'll look for the cause."
+        )
+    parts = [f"Fix this problem in Ultron, as the user describes it: {told[:400]}"]
+    if not described:
+        parts = []
+    if issue:
+        parts.append(issues.task(issue))
+    said = start("\n".join(parts))
+    if issue and _job.get("state") == "planning":
+        issues.drop(issue)
+    return said
+
+
+def fix_alone(issue: dict[str, Any]) -> bool:
+    """ULTRON_SELF_DEV=auto: start repairing a fault right after it happened."""
+    from ultron.server import issues
+
+    if os.environ.get("ULTRON_SELF_DEV") != "auto" or _job.get("state") in (
+        "done",  # waiting for the user's "apply": never throw that away
+        "awaiting_go",
+    ):
+        return False
+    today = f"ultron-self/*-{time.strftime('%Y%m%d')}-*"
+    if len(_git("branch", "--list", today).splitlines()) >= AUTO_PER_DAY:
+        return False
+    if not start(issues.task(issue), auto=True).startswith("Planning"):
+        return False
+    issues.drop(issue)
+    return True
 
 
 def go(said: str) -> str:
@@ -385,16 +663,60 @@ def apply(said: str) -> str:
         return "I need you to say apply it yourself before I change my running code."
     if _git("status", "--porcelain", "--untracked-files=no").strip():
         return "My running code has uncommitted changes, so I won't merge over them."
-    _git(
-        "merge",
-        "--no-ff",
-        "-qm",
-        f"Apply self-dev: {_job['request'][:60]}",
-        _job["branch"],
-    )
+    title = f"{self_undo.APPLIED}{_job['request'][:60]}"
+    try:
+        _git("merge", "--no-ff", "-qm", title, _job["branch"])
+    except RuntimeError:
+        try:
+            _git("merge", "--abort")
+        except RuntimeError:
+            pass  # it refused before it started
+        return (
+            "My code has changed since, and this no longer fits. Nothing was applied; "
+            "ask me for the change again."
+        )
+    self_undo.put_on_trial(_git("rev-parse", "HEAD").strip())
     _job["state"] = "applied"
     _save()
-    return "Applied to my running code. Say restart yourself to load it."
+    _clean_up(_job["dir"])
+    return (
+        "Applied to my running code. Say restart yourself to load it. If I don't come "
+        "up with it, I take it back by myself."
+    )
+
+
+def _clean_up(wt: Path) -> None:
+    """Remove a finished job's copy of the code; its branch stays."""
+    try:  # a link left by a check that was cut off: never delete through it
+        os.rmdir(wt / "frontend/node_modules")
+    except OSError:
+        pass
+    try:
+        _git("worktree", "remove", "--force", str(wt))
+    except RuntimeError:
+        pass  # a file in it is still open; it does no harm
+    shutil.rmtree(wt.parent / f"{wt.name}-home", ignore_errors=True)
+
+
+def undo(said: str) -> str:
+    """Take the last own change out again: only on the user's word."""
+    if not re.search(
+        r"\b(undo|revert|take|roll ?back|wapas|hata(o| do)?)\b", said or "", re.I
+    ):
+        return "I need you to say undo your last change yourself."
+    if not (merge := self_undo.last_applied()):
+        return "There's no change of mine in my code to undo."
+    if _git("status", "--porcelain", "--untracked-files=no").strip():
+        return "My code has uncommitted changes, so I won't undo anything under them."
+    try:
+        title = self_undo.take_back(merge)
+    except RuntimeError:
+        return "Later changes build on that one, so I couldn't take it out by myself."
+    self_undo.passed()
+    if _job.get("state") == "applied":
+        _job["state"] = "undone"
+        _save()
+    return f"I took it out: {title}. Say restart yourself to load my code without it."
 
 
 def stop() -> str:
@@ -638,6 +960,10 @@ def run(name: str, args: dict[str, Any], said: str) -> str:
     action = args.get("action")
     if action == "start":
         return start(str(args.get("request") or said)[:500])
+    if action == "fix":
+        return fix(str(args.get("request") or said))
+    if action == "undo":
+        return undo(said)
     if action == "go":
         return go(said)
     if action == "apply":

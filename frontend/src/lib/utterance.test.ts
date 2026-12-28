@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { finishedPauseMs, firstClause, onlyEnglish, oneAtATime, ringSlice, soundsFinished, sttLanguage, toWav16k, type Ring } from './utterance';
+import { browserPauseMs, finishedPauseMs, firstClause, onlyEnglish, oneAtATime, ringSlice, soundsFinished, sttLanguage, toWav16k, type Ring } from './utterance';
 
 const ring = (size: number, written: number): Ring => {
   const r: Ring = { buf: new Float32Array(size), pos: written, rate: 16000, stop: () => undefined };
@@ -83,4 +83,17 @@ it('never runs two drafts at once', async () => {
   finish.second(true);
   expect(await second).toBe('second');
   await vi.waitFor(() => expect(drafts.busy()).toBe(false));
+});
+
+describe('browserPauseMs', () => {
+  it('answers a finished sentence sooner', () => {
+    expect(browserPauseMs(' What is the weather in Delhi?', '', 1600)).toBe(640);
+    expect(browserPauseMs(' Rohit ko message bhej do.', '', 1600)).toBe(640);
+  });
+  it('gives anything else the whole pause', () => {
+    expect(browserPauseMs(' Remind me to.', '', 1600)).toBe(1600); // stopped on "to"
+    expect(browserPauseMs(' Rohit ko.', '', 1600)).toBe(1600);
+    expect(browserPauseMs(' Open Chrome.', ' and', 1600)).toBe(1600); // still talking
+    expect(browserPauseMs(' what is the weather', '', 1600)).toBe(1600); // Chrome: no punctuation
+  });
 });

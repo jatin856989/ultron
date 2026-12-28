@@ -10,7 +10,7 @@ import { isBargeIn, isPastEcho, shouldBargeIn, STOP_WORDS } from '../lib/echo';
 import { afterReply, backoff, BANNER, isDown, type Refusal } from '../lib/refusal';
 import { checkNoAudio, checkOwnerPcm, ignoredNote, isIgnoredNote, type Verdict } from '../lib/voiceCheck';
 import { monthStats } from '../lib/supportStats';
-import { finishedPauseMs, firstClause, oneAtATime, onlyEnglish, ringSlice, soundsFinished, sttLanguage, toWav16k, type Ring } from '../lib/utterance';
+import { browserPauseMs, finishedPauseMs, firstClause, oneAtATime, onlyEnglish, ringSlice, soundsFinished, sttLanguage, toWav16k, type Ring } from '../lib/utterance';
 import { shouldAutoStartMic, transcriptStandbyHint } from '../lib/handsFree';
 import { useSupporter } from '../lib/early';
 import { checkKey, saveKey } from '../lib/license';
@@ -824,6 +824,7 @@ export function UltronPage() {
     let retryMs = 0;
     let timer: number | undefined;
     let uttFrom = -1; // where this sentence starts in the mic ring buffer
+    let waitMs = settingsRef.current.pauseMs; // silence that ended it
     const commit = () => {
       timer = undefined;
       const said = stripEcho(`${final} ${interim}`.replace(/\s+/g, ' ').trim());
@@ -842,7 +843,7 @@ export function UltronPage() {
       // No mic audio for this sentence still asks the server (#81).
       const check =
         ring && from >= 0
-          ? isOwnerVoice(ring, from, ring.pos - ring.rate * (settingsRef.current.pauseMs / 1000 - 0.3))
+          ? isOwnerVoice(ring, from, ring.pos - ring.rate * (waitMs / 1000 - 0.3))
           : checkNoAudio();
       void check.then((v) =>
         v.owner ? heardRef.current(said) : setLog((l) => [...l, { role: 'system', text: ignoredNote(said, v) }]),
@@ -874,7 +875,8 @@ export function UltronPage() {
       const p = phaseRef.current;
       if (shouldBargeIn(p, live, spokenRef.current, settingsRef.current.bargeIn)) bargeRef.current();
       window.clearTimeout(timer);
-      timer = window.setTimeout(commit, settingsRef.current.pauseMs);
+      waitMs = browserPauseMs(final, interim, settingsRef.current.pauseMs);
+      timer = window.setTimeout(commit, waitMs);
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     r.onerror = (e: any) => {

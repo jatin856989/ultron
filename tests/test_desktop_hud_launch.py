@@ -115,3 +115,33 @@ def test_open_hud_rechecks_window_before_launching_edge(
 
     assert focus_count == 2
     assert calls == []
+
+
+def test_open_hud_does_not_wait_for_ports_nobody_uses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A HUD that comes up after the first look opens at the second, not a round of
+    slow refusals later: those are looked at together."""
+    import threading
+
+    calls: list[list[str]] = []
+    seen: list[int] = []
+    together = threading.Barrier(10, timeout=5)  # breaks when ports are tried in turn
+
+    def is_hud(port: int) -> bool:
+        together.wait()
+        seen.append(port)
+        return port == 5173 and seen.count(5173) == 2
+
+    monkeypatch.delenv("ULTRON_HUD_PORT", raising=False)
+    monkeypatch.setattr(ultron_desktop, "_hud_window", lambda: 0)
+    monkeypatch.setattr(ultron_desktop, "EDGE", Path("msedge.exe"))
+    monkeypatch.setattr(ultron_desktop, "_is_hud", is_hud)
+    own_clock(monkeypatch, ultron_desktop, sleep=lambda _s: None)
+    monkeypatch.setattr(
+        ultron_desktop.subprocess, "Popen", lambda cmd, **_k: calls.append(list(cmd))
+    )
+    ultron_desktop.open_hud()
+    _join_hud_threads()
+    assert len(calls) == 1 and "localhost:5173" in calls[0][1]
+    assert len(seen) == 20

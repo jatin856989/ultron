@@ -138,13 +138,13 @@ def _short(text: str, voice: str | None) -> tuple[np.ndarray, int]:
     return audio, sr
 
 
-def _edge(text: str, voice: str) -> bytes:
+def _edge(text: str, voice: str, pitch: str = PITCH) -> bytes:
     import edge_tts
 
     async def grab() -> bytes:
         buf = b""
         async for chunk in edge_tts.Communicate(
-            text, voice, rate=RATE, pitch=PITCH, receive_timeout=10
+            text, voice, rate=RATE, pitch=pitch, receive_timeout=10
         ).stream():
             if chunk["type"] == "audio":
                 buf += chunk["data"]
@@ -153,27 +153,33 @@ def _edge(text: str, voice: str) -> bytes:
     return asyncio.run(grab())
 
 
-# Edge's Hindi voice stopped reading Hindi in Latin letters (seen 2026-12-28): no audio
-# at all, after 3 s. Once it refuses, the main voice reads that, until the next start.
+# Edge's Hindi voice stopped reading Latin letters (seen 2026-12-28): no audio at all,
+# after 3 s, for Hinglish and for Hindi with an English word in it ("Rohit को बता दिया").
+# Once it refuses, another voice reads that kind of text, until the next start.
 _hinglish_refused = threading.Event()
+_mixed_refused = threading.Event()
+# The main voice can't read Devanagari; this one reads both, so make it as deep as it goes.
+SPARE_HINDI_VOICE, SPARE_PITCH = "hi-IN-SwaraNeural", "-50Hz"
 
 
 def _synth(text: str, voice: str | None) -> tuple[np.ndarray, int]:
     import soundfile as sf
     from edge_tts.exceptions import NoAudioReceived
 
-    voice = voice or VOICE
-    latin = not re.search(languages.get("hi")["script"], text)
-    if not is_hindi(text) or (latin and _hinglish_refused.is_set()):
-        mp3 = _edge(text, voice)
+    if re.search(languages.get("hi")["script"], text):
+        refused, spare = _mixed_refused, (SPARE_HINDI_VOICE, SPARE_PITCH)
+    else:
+        refused, spare = _hinglish_refused, (voice or VOICE, PITCH)
+    latin = bool(re.search(r"[A-Za-z]", text))
+    if not is_hindi(text) or (latin and refused.is_set()):
+        mp3 = _edge(text, *spare)
     else:
         try:
             mp3 = _edge(text, HINDI_VOICE)
         except (NoAudioReceived, TimeoutError):
-            if not latin:  # the main voice can't read Devanagari
-                raise
-            _hinglish_refused.set()
-            mp3 = _edge(text, voice)
+            mp3 = _edge(text, *spare)
+            if latin:  # it worked with another voice, so the text was the problem
+                refused.set()
     data, sr = sf.read(io.BytesIO(mp3), dtype="float32")
     return fx(trim(data, sr), sr), sr
 

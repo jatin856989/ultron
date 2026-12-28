@@ -349,6 +349,10 @@ ULTRON_HOME_CITY=
 ULTRON_VILLAIN=
 OMNIROUTE_LOCAL_FALLBACK=qwen3.5:2b
 
+# Optional: Ultron may change its own code (see "Ultron repairs itself")
+ULTRON_SELF_DEV=
+ULTRON_DEV_AGENT=
+
 # Optional: talk to the orb in another language (example: Brazilian Portuguese)
 ULTRON_STT_LANGUAGE=pt
 ULTRON_REPLY_LANGUAGE=Brazilian Portuguese
@@ -413,6 +417,29 @@ Then open **http://localhost:5173/ultron**.
 - **The risk.** This uses WhatsApp's linked devices through [Baileys](https://github.com/WhiskeySockets/Baileys), not an official API. WhatsApp's terms don't allow automation, and it can restrict or ban a number. Don't send bulk messages with it.
 - **Your chats** are kept on your PC for 30 days (`~/.openjarvis/whatsapp.db`), not encrypted. The link itself is in `~/.openjarvis/whatsapp_baileys_bridge/auth`: whoever copies that folder can read your WhatsApp. **Unlink** deletes both. Messages you ask about go to the AI model you chose.
 - **What a routine may do.** While nobody is watching, Ultron can only look things up. It can't send, open, delete or click, so an instruction hidden in someone's message can't make it act. The exceptions are the fixed actions you set yourself: open an app or website, music and volume, brightness, lock the PC, or one approved WhatsApp text.
+
+## Ultron repairs itself
+
+Off by default. Ultron notes when one of its tools fails because of a bug in its own code: which tool, which line, and what you had asked. With this switched on it tells you, and you decide:
+
+| You say | What happens |
+|---|---|
+| "Fix yourself", "khud ko theek karo" | It plans a repair of the last fault and reads you the plan |
+| "Fix yourself, you said everything twice" | The same, for a problem you describe |
+| "Go" | It writes the change in a separate copy of the code, with a test |
+| "Apply it", then "restart yourself" | The change goes into the running code |
+| "Undo your last change" | It comes out again |
+
+Before it offers a change, a separate run reviews it and Ultron checks it itself: no protected files touched (its safety rules, owner lock, these checks), lint, the tests of everything that changed, and a trial start next to the running one. If Ultron doesn't come up with a change you applied, it takes the change back and starts again. It never pushes to GitHub, and it won't start while your own edits are uncommitted.
+
+In `cloud-keys.env`:
+
+- `ULTRON_SELF_DEV=1` switches it on. With `auto` it starts repairing its own faults without waiting for "go", at most three times a day. "Apply" is always yours to say.
+- `ULTRON_DEV_AGENT=claude` does the coding with [Claude Code](https://claude.com/claude-code) and the account you are logged in to on this PC. The work counts towards your Claude plan, and the parts of Ultron's code it reads go to Anthropic. Without this line it uses OmniRoute.
+
+The coding agent gets none of your keys, and its file tools only reach the separate copy. The tests it writes do run on your PC as you, so read the plan before you say "go", and leave `auto` off if that worries you.
+
+To close Ultron, say "Ultron, quit" or right-click the orb.
 
 ## More about the voice assistant
 

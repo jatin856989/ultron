@@ -146,12 +146,15 @@ def test_feature_requests_for_ultron_reach_self_dev():
         assert not out or out[0] != "self_dev", said
 
 
-def test_apply_needs_a_finished_job_and_the_users_word(monkeypatch):
+def test_apply_needs_a_finished_job_and_the_users_word(monkeypatch, tmp_path):
     calls = []
+    monkeypatch.setattr(self_dev.self_undo, "TRIAL", tmp_path / "on-trial.json")
     monkeypatch.setattr(self_dev, "_git", lambda *a, **k: calls.append(a) or "")
     self_dev._job.clear()
     assert "no finished change" in self_dev.apply("apply it")
-    self_dev._job.update(state="done", branch="ultron-self/x", request="r")
+    self_dev._job.update(
+        state="done", branch="ultron-self/x", request="r", dir=tmp_path / "wt"
+    )
     assert "say apply it yourself" in self_dev.apply("sounds good")
     assert not any(c[0] == "merge" for c in calls)
     assert "Applied" in self_dev.apply("apply it")

@@ -24,6 +24,24 @@ are fixed ones you set yourself.
 dark room. Hinglish is spoken again: Edge's Hindi voice stopped reading Hindi in Latin
 letters, so the main voice takes over.
 
+**Quit by voice or from the orb.** "Ultron, quit" (or "Ultron band ho jao") closes Ultron and
+its window; before, it offered to press Alt+F4. The orb's right-click menu has Quit Ultron too.
+
+**Ultron repairs itself** (off by default, `ULTRON_SELF_DEV=1`). It notes faults in its own
+code; "fix yourself" plans a repair, "go" writes it in a separate copy, "apply it" puts it in,
+"undo your last change" takes it out. A change it can't start with is taken back by itself.
+`ULTRON_DEV_AGENT=claude` uses your own Claude Code login. The coding agent's file tools no
+longer reach outside its copy.
+
+**Answers sooner in Edge.** A sentence that reads as finished is answered about a second
+sooner, as with the local ears.
+
+**Fixed:** Ultron's window could open 40 seconds late at start.
+
+**Fixed:** sentences said before a tool call were often said again after it.
+
+**Fixed:** Hindi with an English word in it ("Rohit को बता दिया") was not spoken at all.
+
 **Starts without internet.** With a cloud brain chosen, Ultron no longer stops when it starts
 before the Wi-Fi is up (as it does with Windows): it answers as soon as there is a connection.
 
