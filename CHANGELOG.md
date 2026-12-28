@@ -20,6 +20,13 @@ and emoji no longer stop it on Windows, and a failed send is no longer reported 
 the result, also on Telegram. Unattended, Ultron can only look things up; the only actions
 are fixed ones you set yourself.
 
+**A villain's voice.** `ULTRON_VILLAIN=1` (up to 2) gives Ultron a bigger throat, a growl and a
+dark room. Hinglish is spoken again: Edge's Hindi voice stopped reading Hindi in Latin
+letters, so the main voice takes over.
+
+**Starts without internet.** With a cloud brain chosen, Ultron no longer stops when it starts
+before the Wi-Fi is up (as it does with Windows): it answers as soon as there is a connection.
+
 **From OpenJarvis:** skills are scanned for prompt injection before they are installed;
 skill names can't point outside the skills folder; `apply_patch` keeps to the allowed
 folders; `shell_exec` stops the whole process tree on a timeout; long chats no longer lose

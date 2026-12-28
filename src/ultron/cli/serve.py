@@ -187,6 +187,41 @@ def _resolve_server_model(
     return available[0] if available else ""
 
 
+def _brain_provider() -> str:
+    """The cloud provider chosen for Ultron's brain, or ""."""
+    from ultron.server.ultron_brain import PROVIDERS
+
+    name = os.environ.get("ULTRON_PROVIDER", "").strip().lower()
+    return name if name in PROVIDERS else ""
+
+
+def _brain_engine(config):
+    """An engine to start with when none answers but Ultron's brain has a provider.
+
+    The brain calls that provider by itself. Without this, an Ultron that starts with
+    Windows, before the Wi-Fi is up, stops at once and stays off.
+    """
+    from ultron.core.registry import EngineRegistry
+    from ultron.engine._discovery import _make_engine
+
+    provider = _brain_provider()
+    key = "nim" if provider == "nvidia" else "ollama"
+    if not provider or not EngineRegistry.contains(key):
+        return None
+    logger.warning("No engine answers yet; starting for the %s brain", provider)
+    return key, _make_engine(key, config)
+
+
+def _brain_model() -> str:
+    """The brain's own model, when no engine can list any."""
+    from ultron.server.ultron_brain import PROVIDERS
+
+    provider = _brain_provider()
+    if not provider:
+        return ""
+    return os.environ.get("ULTRON_BRAIN_MODEL", "").strip() or PROVIDERS[provider][2]
+
+
 def _load_cloud_env() -> None:
     """cloud-keys.env into the environment; what is already set there wins."""
     from ultron.core.paths import get_config_dir
@@ -288,6 +323,8 @@ def serve(
         model_name or config.server.model or config.intelligence.default_model or None
     )
     resolved = get_engine(config, engine_key, model=selection_model)
+    if resolved is None and not engine_key:
+        resolved = _brain_engine(config)
     if resolved is None:
         console.print(
             "[red bold]No inference engine available.[/red bold]\n\n"
@@ -375,12 +412,15 @@ def serve(
     configured_model = (
         model_name or config.server.model or config.intelligence.default_model
     )
-    model_name = _resolve_server_model(
-        model_name,
-        config=config,
-        engine_name=engine_name,
-        engine=engine,
-        all_models=all_models,
+    model_name = (
+        _resolve_server_model(
+            model_name,
+            config=config,
+            engine_name=engine_name,
+            engine=engine,
+            all_models=all_models,
+        )
+        or _brain_model()
     )
     if configured_model and model_name and model_name != configured_model:
         console.print(

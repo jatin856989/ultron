@@ -29,3 +29,49 @@ def test_only_short_lines_are_kept(monkeypatch):
         v.synth(text)
     v._short.cache_clear()
     assert made == ["Done.", "long " * 20, "long " * 20]
+
+
+@pytest.fixture
+def edge(monkeypatch):
+    """Edge TTS, played by the test: the Hindi voice refuses Hindi in Latin letters."""
+    from edge_tts.exceptions import NoAudioReceived
+
+    asked = []
+
+    def speak(text, voice):
+        asked.append(voice)
+        if voice == v.HINDI_VOICE and text.isascii():
+            raise NoAudioReceived("No audio was received.")
+        return v.wav_bytes(np.full(SR // 4, 0.5, np.float32), SR)
+
+    monkeypatch.setattr(v, "_edge", speak)
+    v._hinglish_refused.clear()
+    yield asked
+    v._hinglish_refused.clear()
+
+
+def test_hinglish_is_still_spoken_when_the_hindi_voice_refuses(edge):
+    for _ in range(2):
+        audio, _ = v._synth("Haan sir, aapka kaam ho gaya hai.", None)
+        assert len(audio)
+    # It waits for the refusal once, not before every sentence.
+    assert edge == [v.HINDI_VOICE, v.VOICE, v.VOICE]
+
+
+def test_devanagari_keeps_the_hindi_voice(edge):
+    v._hinglish_refused.set()
+    v._synth("हाँ सर, आपका काम हो गया है।", None)
+    assert edge == [v.HINDI_VOICE]
+
+
+def test_the_villain_is_deeper_and_never_clips(monkeypatch):
+    tone = (0.5 * np.sin(2 * np.pi * 220 * np.arange(SR) / SR)).astype(np.float32)
+
+    def pitch(audio):
+        return np.fft.rfft(audio).__abs__().argmax() * SR / len(audio)
+
+    assert pitch(v.fx(tone, SR)) == pytest.approx(220, abs=3)
+    monkeypatch.setattr(v, "VILLAIN", 1.5)
+    out = v.fx(tone, SR)
+    assert pitch(out) == pytest.approx(220 / 1.21, abs=3)
+    assert out.dtype == np.float32 and np.abs(out).max() <= 0.901

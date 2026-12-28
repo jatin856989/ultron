@@ -3,6 +3,8 @@
 Used by the desktop app, the HUD (/v1/ultron/speak) and Telegram voice notes.
 ponytail: plain numpy/scipy filters (comb + doubling + ring mod), no DSP library.
 Tune with ULTRON_VOICE / ULTRON_PITCH / ULTRON_FX (0 = clean, 1 = default, 2 = heavy).
+ULTRON_VILLAIN (0 = off, 1 = on, up to 2) makes it a movie villain's: a bigger throat,
+a growl under the words and a dark room around them.
 """
 
 from __future__ import annotations
@@ -20,7 +22,9 @@ from ultron import languages
 
 VOICE = os.environ.get("ULTRON_VOICE", "en-US-ChristopherNeural")
 PITCH = os.environ.get("ULTRON_PITCH", "-12Hz")
-RATE = os.environ.get("ULTRON_RATE", "-6%")
+VILLAIN = min(2.0, max(0.0, float(os.environ.get("ULTRON_VILLAIN") or 0)))
+# The villain's bigger throat already slows the words down (see _deepen).
+RATE = os.environ.get("ULTRON_RATE", "+0%" if VILLAIN else "-6%")
 # Hindi (Devanagari) read by an English voice comes out mangled: it gets a Hindi voice.
 HINDI_VOICE = os.environ.get("ULTRON_HINDI_VOICE", languages.get("hi")["tts_voice"])
 # Hindi in Latin letters ("haan sir, koi aur baat") too: the model often writes it that
@@ -38,6 +42,32 @@ def is_hindi(text: str) -> bool:
     return hits >= 2 and hits >= 0.25 * len(words)
 
 
+def _deepen(x: np.ndarray, k: float) -> np.ndarray:
+    """Play it slower: pitch and throat size drop together, as in a bigger creature.
+    (Edge's own pitch setting keeps the throat, so it sounds low but not large.)"""
+    from scipy.signal import resample_poly
+
+    return resample_poly(x, round(100 * (1 + 0.14 * k)), 100).astype(np.float32)
+
+
+def _menace(x: np.ndarray, sr: int, k: float) -> np.ndarray:
+    """A growl that follows the words, and the echo of a dark hall after them."""
+    from scipy.signal import butter, fftconvolve, lfilter
+
+    x = x / (float(np.max(np.abs(x))) or 1.0)
+    t = np.arange(len(x)) / sr
+    chest = lfilter(*butter(2, 700 / (sr / 2)), x)
+    growl = np.tanh(5 * chest) * (0.6 + 0.4 * np.sin(2 * np.pi * 29 * t))
+    dry = x + k * 0.22 * growl
+    n = int(sr * 0.45)
+    hall = np.random.default_rng(7).standard_normal(n) * np.exp(-np.arange(n) / sr * 9)
+    hall = lfilter(*butter(2, 1800 / (sr / 2)), hall)
+    hall /= float(np.sqrt(np.sum(hall**2)))
+    # The hall rings on after the last word, but not into the next sentence.
+    padded = np.concatenate([dry, np.zeros(int(sr * 0.25))])
+    return padded + k * 0.16 * fftconvolve(padded, hall)[: len(padded)]
+
+
 def fx(audio: np.ndarray, sr: int, amount: float | None = None) -> np.ndarray:
     """Metallic resonance + a second, slightly late voice + a faint digital buzz."""
     from scipy.signal import butter, lfilter
@@ -45,6 +75,8 @@ def fx(audio: np.ndarray, sr: int, amount: float | None = None) -> np.ndarray:
     k = float(os.environ.get("ULTRON_FX", "1")) if amount is None else amount
     x = audio.mean(axis=1) if audio.ndim > 1 else audio
     x = x.astype(np.float32)
+    if VILLAIN:
+        x = _deepen(x, VILLAIN)
     if k <= 0:
         return x
     d = int(sr * 0.0085)  # ~118 Hz comb = hollow metal-mask ring
@@ -59,6 +91,8 @@ def fx(audio: np.ndarray, sr: int, amount: float | None = None) -> np.ndarray:
     t = np.arange(len(x)) / sr
     ring = x * np.sin(2 * np.pi * 46 * t)
     y = x + k * (0.32 * comb + 0.28 * late + 0.55 * low + 0.12 * ring)
+    if VILLAIN:
+        y = _menace(y, sr, VILLAIN)
     peak = float(np.max(np.abs(y))) or 1.0
     return (y / peak * 0.9).astype(np.float32)
 
@@ -104,23 +138,43 @@ def _short(text: str, voice: str | None) -> tuple[np.ndarray, int]:
     return audio, sr
 
 
-def _synth(text: str, voice: str | None) -> tuple[np.ndarray, int]:
+def _edge(text: str, voice: str) -> bytes:
     import edge_tts
-    import soundfile as sf
 
     async def grab() -> bytes:
         buf = b""
         async for chunk in edge_tts.Communicate(
-            text,
-            HINDI_VOICE if is_hindi(text) else voice or VOICE,
-            rate=RATE,
-            pitch=PITCH,
+            text, voice, rate=RATE, pitch=PITCH, receive_timeout=10
         ).stream():
             if chunk["type"] == "audio":
                 buf += chunk["data"]
         return buf
 
-    data, sr = sf.read(io.BytesIO(asyncio.run(grab())), dtype="float32")
+    return asyncio.run(grab())
+
+
+# Edge's Hindi voice stopped reading Hindi in Latin letters (seen 2026-12-28): no audio
+# at all, after 3 s. Once it refuses, the main voice reads that, until the next start.
+_hinglish_refused = threading.Event()
+
+
+def _synth(text: str, voice: str | None) -> tuple[np.ndarray, int]:
+    import soundfile as sf
+    from edge_tts.exceptions import NoAudioReceived
+
+    voice = voice or VOICE
+    latin = not re.search(languages.get("hi")["script"], text)
+    if not is_hindi(text) or (latin and _hinglish_refused.is_set()):
+        mp3 = _edge(text, voice)
+    else:
+        try:
+            mp3 = _edge(text, HINDI_VOICE)
+        except (NoAudioReceived, TimeoutError):
+            if not latin:  # the main voice can't read Devanagari
+                raise
+            _hinglish_refused.set()
+            mp3 = _edge(text, voice)
+    data, sr = sf.read(io.BytesIO(mp3), dtype="float32")
     return fx(trim(data, sr), sr), sr
 
 

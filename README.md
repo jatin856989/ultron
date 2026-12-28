@@ -345,6 +345,8 @@ GOOGLE_CALENDAR_ICS=
 
 # Optional tuning
 ULTRON_HOME_CITY=
+# A movie villain's voice: empty = off, 1 = clear, 2 = heaviest
+ULTRON_VILLAIN=
 OMNIROUTE_LOCAL_FALLBACK=qwen3.5:2b
 
 # Optional: talk to the orb in another language (example: Brazilian Portuguese)
